@@ -31,12 +31,22 @@ Formats:
   human, json, sarif, compact, markdown, codeclimate, badge
 
 Fallow-compatible aliases:
-  -r/--root, -f/--format, --output, --ci, --fail-on-issues, --sarif-file
+  -r/--root, -f/--format, --output, -q/--quiet, --ci, --fail-on-issues, --sarif-file
 
 Scope:
   scribe obeys .gitignore by default, reads ignorePatterns from .fallowrc.json
   or fallowrc.json, and accepts repeatable --exclude glob patterns.
 HELP
+}
+
+require_value() {
+  local opt="$1"
+  local count="$2"
+  local val="${3:-}"
+  if (( count < 2 )) || [[ -z "$val" ]]; then
+    printf "scribe: %s requires a non-empty value\n" "$opt" >&2
+    exit 2
+  fi
 }
 
 while (( $# > 0 )); do
@@ -46,14 +56,33 @@ while (( $# > 0 )); do
       shift
       ;;
     --threshold)
-      threshold="${2:-100}"
+      require_value "$1" "$#" "${2:-}"
+      threshold="$2"
       shift 2
+      ;;
+    --threshold=*)
+      threshold="${1#*=}"
+      if [[ -z "$threshold" ]]; then
+        printf "scribe: --threshold requires a non-empty value\n" >&2
+        exit 2
+      fi
+      shift
       ;;
     -r|--root)
-      roots+=("${2:-.}")
+      require_value "$1" "$#" "${2:-}"
+      roots+=("$2")
       shift 2
       ;;
-    --quiet)
+    --root=*)
+      val="${1#*=}"
+      if [[ -z "$val" ]]; then
+        printf "scribe: --root requires a non-empty value\n" >&2
+        exit 2
+      fi
+      roots+=("$val")
+      shift
+      ;;
+    -q|--quiet)
       quiet=1
       shift
       ;;
@@ -66,19 +95,30 @@ while (( $# > 0 )); do
       shift
       ;;
     --exclude)
-      exclude_patterns+=("${2:-}")
+      require_value "$1" "$#" "${2:-}"
+      exclude_patterns+=("$2")
       shift 2
       ;;
     --exclude=*)
-      exclude_patterns+=("${1#*=}")
+      val="${1#*=}"
+      if [[ -z "$val" ]]; then
+        printf "scribe: --exclude requires a non-empty value\n" >&2
+        exit 2
+      fi
+      exclude_patterns+=("$val")
       shift
       ;;
     --format|-f|--output)
-      format="${2:-human}"
+      require_value "$1" "$#" "${2:-}"
+      format="$2"
       shift 2
       ;;
     --format=*|--output=*)
       format="${1#*=}"
+      if [[ -z "$format" ]]; then
+        printf "scribe: %s requires a non-empty value\n" "${1%%=*}" >&2
+        exit 2
+      fi
       shift
       ;;
     --ci)
@@ -92,11 +132,16 @@ while (( $# > 0 )); do
       shift
       ;;
     --sarif-file)
-      sarif_file="${2:-}"
+      require_value "$1" "$#" "${2:-}"
+      sarif_file="$2"
       shift 2
       ;;
     --sarif-file=*)
       sarif_file="${1#*=}"
+      if [[ -z "$sarif_file" ]]; then
+        printf "scribe: --sarif-file requires a non-empty value\n" >&2
+        exit 2
+      fi
       shift
       ;;
     -V|--version)
@@ -107,6 +152,17 @@ while (( $# > 0 )); do
       usage
       exit 0
       ;;
+    --)
+      shift
+      while (( $# > 0 )); do
+        roots+=("$1")
+        shift
+      done
+      ;;
+    -*)
+      printf "scribe: unknown option: %s\n" "$1" >&2
+      exit 2
+      ;;
     *)
       roots+=("$1")
       shift
@@ -114,21 +170,57 @@ while (( $# > 0 )); do
   esac
 done
 
+if ! awk -v t="$threshold" 'BEGIN { exit (t ~ /^[0-9]+(\.[0-9]+)?$/ && t + 0 >= 0 && t + 0 <= 100) ? 0 : 1 }'; then
+  printf "scribe: --threshold must be a number between 0 and 100 (got '%s')\n" "$threshold" >&2
+  exit 2
+fi
+
 if (( ${#roots[@]} == 0 )); then
   roots=(".")
 fi
 
+abs_roots=()
+for r in "${roots[@]}"; do
+  if [[ ! -e "$r" ]]; then
+    printf "scribe: path does not exist: %s\n" "$r" >&2
+    exit 2
+  fi
+  if [[ -d "$r" ]]; then
+    abs_roots+=("${r:A}")
+  else
+    abs_roots+=("${r:A:h}")
+  fi
+done
+
+if [[ -n "$sarif_file" && -L "$sarif_file" ]]; then
+  printf "scribe: refusing to overwrite symlinked --sarif-file: %s\n" "$sarif_file" >&2
+  exit 1
+fi
+
 tmp_report="$(mktemp)"
-trap 'rm -f "$tmp_report"' EXIT
+trap 'rm -f -- "$tmp_report"' EXIT
 
 normalize_path() {
   local file="$1"
   file="${file#./}"
   file="${file:A}"
 
-  local cwd="${PWD:A}"
-  if [[ "$file" == "$cwd"/* ]]; then
-    file="${file#$cwd/}"
+  # Strip the longest matching --root prefix BEFORE $PWD so --root "$PWD/sub"
+  # resolves relative to sub/ when matching sub/.fallowrc.json ignorePatterns.
+  local best_prefix=""
+  local r
+  for r in "${abs_roots[@]}"; do
+    if [[ "$file" == "$r"/* && ${#r} -gt ${#best_prefix} ]]; then
+      best_prefix="$r"
+    fi
+  done
+  if [[ -n "$best_prefix" ]]; then
+    file="${file#$best_prefix/}"
+  else
+    local cwd="${PWD:A}"
+    if [[ "$file" == "$cwd"/* ]]; then
+      file="${file#$cwd/}"
+    fi
   fi
 
   print -r -- "$file"
@@ -145,6 +237,103 @@ add_fallow_excludes_for_root() {
   fi
 
   [[ -n "$config" ]] || return 0
+
+  if command -v python3 >/dev/null 2>&1; then
+    while IFS= read -r pattern; do
+      [[ -n "$pattern" ]] && exclude_patterns+=("$pattern")
+    done < <(
+      python3 - "$config" <<'PYJSONC' 2>/dev/null
+import json
+import sys
+from pathlib import Path
+
+raw = Path(sys.argv[1]).read_text(encoding="utf-8")
+
+# String-aware JSONC comment stripper (preserves // inside strings such as https:// URLs).
+out = []
+i = 0
+n = len(raw)
+in_str = False
+escape = False
+while i < n:
+    ch = raw[i]
+    if in_str:
+        out.append(ch)
+        if escape:
+            escape = False
+        elif ch == "\\":
+            escape = True
+        elif ch == '"':
+            in_str = False
+        i += 1
+        continue
+    if ch == '"':
+        in_str = True
+        out.append(ch)
+        i += 1
+        continue
+    if ch == "/" and i + 1 < n and raw[i + 1] == "/":
+        i += 2
+        while i < n and raw[i] not in ("\n", "\r"):
+            i += 1
+        continue
+    if ch == "/" and i + 1 < n and raw[i + 1] == "*":
+        i += 2
+        while i + 1 < n and not (raw[i] == "*" and raw[i + 1] == "/"):
+            i += 1
+        i += 2
+        continue
+    out.append(ch)
+    i += 1
+
+# Strip trailing commas outside strings before } or ].
+cleaned = "".join(out)
+final = []
+in_str = False
+escape = False
+i = 0
+m = len(cleaned)
+while i < m:
+    ch = cleaned[i]
+    if in_str:
+        final.append(ch)
+        if escape:
+            escape = False
+        elif ch == "\\":
+            escape = True
+        elif ch == '"':
+            in_str = False
+        i += 1
+        continue
+    if ch == '"':
+        in_str = True
+        final.append(ch)
+        i += 1
+        continue
+    if ch == ",":
+        j = i + 1
+        while j < m and cleaned[j] in " \t\r\n":
+            j += 1
+        if j < m and cleaned[j] in "}]":
+            i += 1
+            continue
+    final.append(ch)
+    i += 1
+
+data = json.loads("".join(final))
+if not isinstance(data, dict):
+    sys.exit(0)
+for key in ("ignorePatterns", "exclude", "excludes"):
+    vals = data.get(key)
+    if isinstance(vals, list):
+        for item in vals:
+            if isinstance(item, str) and item:
+                print(item)
+PYJSONC
+    )
+    return 0
+  fi
+
   command -v jq >/dev/null 2>&1 || return 0
 
   while IFS= read -r pattern; do
@@ -157,6 +346,7 @@ add_fallow_excludes_for_root() {
         (.excludes // [])
       ]
       | flatten
+      | map(select(type == "string"))
       | .[]
     ' "$config" 2>/dev/null
   )
@@ -179,6 +369,16 @@ json_escape() {
       printf "%s", s
     }
   ' "$1"
+}
+
+sha1_hex() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum | awk '{print $1}'
+  elif command -v sha1sum >/dev/null 2>&1; then
+    sha1sum | awk '{print $1}'
+  else
+    sha256sum | awk '{print $1}'
+  fi
 }
 
 is_source_file() {
@@ -235,10 +435,15 @@ is_excluded_by_pattern() {
 
 is_gitignored_file() {
   local file="$1"
-
   command -v git >/dev/null 2>&1 || return 1
-  git rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 1
-  git check-ignore -q -- "$file" 2>/dev/null
+
+  local abs="${file:A}"
+  local dir="${abs:h}"
+  local base="${abs:t}"
+  [[ -d "$dir" ]] || return 1
+
+  git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 1
+  git -C "$dir" check-ignore -q -- "$base" 2>/dev/null
 }
 
 is_out_of_scope_file() {
@@ -303,7 +508,6 @@ has_public_symbol() {
 has_module_doc() {
   local file="$1"
   awk '
-    BEGIN { seen_shebang = 0 }
     NR == 1 && /^#!/ { next }
     /^[[:space:]]*\/\* eslint-disable[^*]*\*\/[[:space:]]*$/ { next }
     /^[[:space:]]*$/ { next }
@@ -315,27 +519,59 @@ has_module_doc() {
 
 insert_module_doc() {
   local file="$1"
-  local doc
-  doc="$(comment_block_for "$file")"
-  local tmp
-  tmp="$(mktemp)"
-
-  if head -n 1 "$file" | grep -q '^#!'; then
-    head -n 1 "$file" > "$tmp"
-    printf '%s\n' "$doc" >> "$tmp"
-    tail -n +2 "$file" >> "$tmp"
-  else
-    printf '%s\n' "$doc" > "$tmp"
-    cat "$file" >> "$tmp"
+  if [[ -L "$file" || ! -f "$file" ]]; then
+    printf "scribe: refusing to modify symlink or non-regular file: %s\n" "$file" >&2
+    return 1
   fi
 
-  mv "$tmp" "$file"
+  local doc
+  doc="$(comment_block_for "$file")"
+  local dir="${file:A:h}"
+  local tmp
+  tmp="$(mktemp "${dir}/.scribe-XXXXXX")" || return 1
+
+  local write_ok=0
+  if head -n 1 -- "$file" | grep -q '^#!'; then
+    if head -n 1 -- "$file" > "$tmp" \
+      && printf '%s\n' "$doc" >> "$tmp" \
+      && tail -n +2 -- "$file" >> "$tmp"; then
+      write_ok=1
+    fi
+  else
+    if printf '%s\n' "$doc" > "$tmp" && cat -- "$file" >> "$tmp"; then
+      write_ok=1
+    fi
+  fi
+
+  if (( ! write_ok )); then
+    rm -f -- "$tmp"
+    return 1
+  fi
+
+  # Re-check non-symlink before in-place overwrite (preserves mode/owner portably
+  # across Linux and macOS without GNU-only chmod --reference).
+  if [[ -L "$file" || ! -f "$file" ]]; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+
+  local rc=0
+  cat -- "$tmp" > "$file" || rc=$?
+  rm -f -- "$tmp"
+  return "$rc"
 }
 
 find_files() {
-  find "$@" \
-    \( -path '*/.git' -o -path '*/.claude' -o -path '*/node_modules' -o -path '*/.next' -o -path '*/coverage' -o -path '*/dist' -o -path '*/build' -o -path '*/target' -o -path '*/vendor' \) -prune \
-    -o -type f -print
+  local target
+  for target in "$@"; do
+    if [[ -d "$target" ]]; then
+      find "$target" \
+        -mindepth 1 \( -name '.git' -o -name '.claude' -o -name 'node_modules' -o -name '.next' -o -name 'coverage' -o -name 'dist' -o -name 'build' -o -name 'target' -o -name 'vendor' \) -prune \
+        -o -type f -print
+    elif [[ -f "$target" && ! -L "$target" ]]; then
+      print -r -- "$target"
+    fi
+  done | LC_ALL=C sort
 }
 
 if (( fix )); then
@@ -507,7 +743,7 @@ render_codeclimate() {
       (( first )) || printf ','
       first=0
       local fingerprint
-      fingerprint="$(printf '%s:%s:%s' "$file" "$line" "$name" | shasum | awk '{print $1}')"
+      fingerprint="$(printf '%s:%s:%s' "$file" "$line" "$name" | sha1_hex)"
       printf '{"type":"issue","check_name":"missing-docstring","description":"Missing docstring for %s","categories":["Style"],"location":{"path":"%s","lines":{"begin":%d,"end":%d}},"fingerprint":"%s","severity":"minor"}' \
         "$(json_escape "$name")" "$(json_escape "$file")" "$line" "$line" "$fingerprint"
     done < "$tmp_report"

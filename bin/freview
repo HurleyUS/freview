@@ -24,18 +24,45 @@ Forwarded shared flags:
 HELP
 }
 
+require_value() {
+  local opt="$1"
+  local count="$2"
+  local val="${3:-}"
+  if (( count < 2 )) || [[ -z "$val" ]]; then
+    printf "freview: %s requires a non-empty value\n" "$opt" >&2
+    usage >&2
+    exit 2
+  fi
+}
+
 while (( $# > 0 )); do
   case "$1" in
     -r|--root)
-      root="${2:-.}"
+      require_value "$1" "$#" "${2:-}"
+      root="$2"
       shift 2
       ;;
+    --root=*)
+      root="${1#*=}"
+      if [[ -z "$root" ]]; then
+        printf "freview: --root requires a non-empty value\n" >&2
+        usage >&2
+        exit 2
+      fi
+      shift
+      ;;
     -f|--format|--output)
-      format="${2:-markdown}"
+      require_value "$1" "$#" "${2:-}"
+      format="$2"
       shift 2
       ;;
     --format=*|--output=*)
       format="${1#*=}"
+      if [[ -z "$format" ]]; then
+        printf "freview: %s requires a non-empty value\n" "${1%%=*}" >&2
+        usage >&2
+        exit 2
+      fi
       shift
       ;;
     -q|--quiet)
@@ -73,7 +100,17 @@ while (( $# > 0 )); do
   esac
 done
 
+if [[ ! -d "$root" ]]; then
+  printf "freview: root directory not found: %s\n" "$root" >&2
+  exit 2
+fi
+
 review_file="$root/REVIEW.md"
+if [[ -L "$review_file" ]]; then
+  printf "freview: refusing to overwrite symlinked report path: %s\n" "$review_file" >&2
+  exit 1
+fi
+
 script_dir="${0:A:h}"
 scribe_bin="$script_dir/scribe"
 
@@ -92,10 +129,11 @@ scribe_args=("--root" "$root" "--format" "$format")
 
 section_tmp="$(mktemp)"
 report_tmp="$(mktemp)"
+human_tmp=""
 current_report="$report_tmp"
-trap 'rm -f "$section_tmp" "$report_tmp"' EXIT
+trap 'rm -f -- "$section_tmp" "$report_tmp" ${human_tmp:+"$human_tmp"}' EXIT
 
-section_has_sarif_results() {
+section_is_clean_sarif() {
   python3 - "$section_tmp" <<'PYSARIF'
 import json
 import sys
@@ -106,33 +144,57 @@ try:
 except Exception:
     sys.exit(1)
 
-for run in payload.get("runs", []):
-    if run.get("results"):
-        sys.exit(0)
+if not isinstance(payload, dict):
+    sys.exit(1)
+if not isinstance(payload.get("version"), str) or not payload["version"].strip():
+    sys.exit(1)
 
-sys.exit(1)
+runs = payload.get("runs")
+if not isinstance(runs, list) or len(runs) == 0:
+    sys.exit(1)
+
+for run in runs:
+    if not isinstance(run, dict):
+        sys.exit(1)
+    if "results" in run and run["results"] is not None:
+        if not isinstance(run["results"], list) or len(run["results"]) > 0:
+            sys.exit(1)
+    if "invocations" in run and run["invocations"] is not None:
+        invocations = run["invocations"]
+        if not isinstance(invocations, list):
+            sys.exit(1)
+        for inv in invocations:
+            if not isinstance(inv, dict):
+                sys.exit(1)
+            if inv.get("executionSuccessful") is False:
+                sys.exit(1)
+
+sys.exit(0)
 PYSARIF
 }
 
-append_section() {
-  local title="$1"
-  shift
+append_section_internal() {
+  local allow_empty_sarif="$1"
+  local title="$2"
+  shift 2
   : > "$section_tmp"
 
   "$@" > "$section_tmp" 2>&1
   local section_status=$?
 
   # Some Fallow SARIF commands can exit non-zero even when they produced a
-  # valid report with zero results. Keep the gate blocking real findings, but
-  # don't fail empty SARIF output.
-  if (( section_status != 0 )) && [[ "$format" == "sarif" ]] && ! section_has_sarif_results; then
+  # valid SARIF report with zero results and no failed invocations. Only forgive
+  # strictly valid empty SARIF output on SARIF-producing sections.
+  if (( allow_empty_sarif == 1 && section_status != 0 && section_status < 126 )) \
+    && [[ "$format" == "sarif" ]] \
+    && section_is_clean_sarif; then
     section_status=0
   fi
 
   if [[ -s "$section_tmp" || "$section_status" -ne 0 ]]; then
     {
       printf "\n## %s\n\n" "$title"
-      cat "$section_tmp"
+      cat -- "$section_tmp"
       printf "\n"
     } >> "$current_report"
   fi
@@ -140,11 +202,29 @@ append_section() {
   return "$section_status"
 }
 
+append_section() {
+  local title="$1"
+  shift
+  append_section_internal 0 "$title" "$@"
+}
+
+append_sarif_section() {
+  local title="$1"
+  shift
+  append_section_internal 1 "$title" "$@"
+}
+
 append_health_section() {
-  append_section "HEALTH" bunx --bun fallow "${fallow_args[@]}" health --complexity
+  append_sarif_section "HEALTH" bunx --bun fallow "${fallow_args[@]}" health --complexity
   local health_status=$?
 
-  if [[ "$health_status" -ne 0 ]] && ! grep -Eq '✗|✘|×|fail|error' "$section_tmp"; then
+  if [[ "$format" == "sarif" ]]; then
+    return "$health_status"
+  fi
+
+  if (( health_status != 0 && health_status < 126 )) \
+    && [[ -s "$section_tmp" ]] \
+    && ! grep -Eiq '✗|✘|×|fail|error|command not found|not found|traceback|panic' "$section_tmp"; then
     return 0
   fi
 
@@ -156,15 +236,24 @@ observability_gate() {
 
   python3 - "$gate_root" <<'PYOBS'
 import json
+import os
 import sys
 from pathlib import Path
 
 root = Path(sys.argv[1]).resolve()
 package_path = root / "package.json"
-vercel_path = root / ".vercel" / "project.json"
 package = {}
 deps = {}
-if package_path.exists():
+if package_path.exists() or package_path.is_symlink():
+    if package_path.is_symlink():
+        print("FAIL: refusing symlinked package.json")
+        sys.exit(1)
+    try:
+        resolved_pkg = package_path.resolve()
+        resolved_pkg.relative_to(root)
+    except Exception:
+        print("FAIL: package.json escapes repository root")
+        sys.exit(1)
     try:
         package = json.loads(package_path.read_text())
     except Exception as exc:
@@ -178,15 +267,21 @@ if package_path.exists():
 skip_dirs = {".git", ".next", ".vercel", "node_modules", "dist", "build", "coverage", ".turbo", "DerivedData", ".expo"}
 suffixes = {".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".cjs", ".json", ".swift", ".kt", ".java", ".m", ".mm", ".plist", ".gradle", ".kts", ".rb"}
 texts = []
-for path in root.rglob("*"):
-    if any(part in skip_dirs for part in path.parts):
-        continue
-    if not path.is_file() or path.suffix not in suffixes:
-        continue
-    try:
-        texts.append((str(path.relative_to(root)), path.read_text(errors="ignore")))
-    except Exception:
-        pass
+for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    current = Path(dirpath)
+    dirnames[:] = [
+        d for d in sorted(dirnames)
+        if d not in skip_dirs and not (current / d).is_symlink()
+    ]
+    for name in sorted(filenames):
+        path = current / name
+        if path.is_symlink() or not path.is_file() or path.suffix not in suffixes:
+            continue
+        try:
+            rel = str(path.relative_to(root))
+            texts.append((rel, path.read_text(errors="ignore")))
+        except Exception:
+            pass
 
 blob = "\n".join(text for _, text in texts)
 files = {rel for rel, _ in texts}
@@ -291,10 +386,10 @@ PYOBS
 
   local env_output env_status
   if [[ -n "${VERCEL_TOKEN:-}" ]]; then
-    env_output="$(cd "$gate_root" && vercel env ls production --token "$VERCEL_TOKEN" 2>&1)"
+    env_output="$(cd -- "$gate_root" && vercel env ls production --token "$VERCEL_TOKEN" 2>&1)"
     env_status=$?
   else
-    env_output="$(cd "$gate_root" && vercel env ls production 2>&1)"
+    env_output="$(cd -- "$gate_root" && vercel env ls production 2>&1)"
     env_status=$?
   fi
 
@@ -335,6 +430,10 @@ print("PASS: Vercel production env vars confirmed for Sentry/PostHog")
 prefer_push_only_fallow_gate() {
   local gate_path="$root/.claude/hooks/fallow-gate.sh"
 
+  if [[ -L "$gate_path" ]]; then
+    printf "freview: refusing symlinked hook file: %s\n" "$gate_path" >&2
+    return 1
+  fi
   if [[ ! -f "$gate_path" ]]; then
     return 0
   fi
@@ -344,47 +443,55 @@ import sys
 from pathlib import Path
 
 path = Path(sys.argv[1])
-content = path.read_text()
-content = content.replace(
+if path.is_symlink() or not path.is_file():
+    sys.stderr.write(f"freview: refusing non-regular or symlinked hook file: {path}\n")
+    sys.exit(1)
+original = path.read_text()
+updated = original.replace(
     "Blocks Claude Code git commit and git push when fallow audit returns verdict fail.",
     "Blocks Claude Code git push when fallow audit returns verdict fail.",
 )
-content = content.replace(
+updated = updated.replace(
     "git[[:space:]]+(commit|push)([[:space:]]|$)",
     "git[[:space:]]+push([[:space:]]|$)",
 )
-path.write_text(content)
+if updated != original:
+    path.write_text(updated)
 PYGATE
 }
 
 overall_status=0
 
 (
-  cd "$root" || exit 1
+  cd -- "$root" || exit 1
   bunx --bun fallow init --quiet > /dev/null 2>&1
   bunx --bun fallow setup-hooks --quiet > /dev/null 2>&1
 )
 
-prefer_push_only_fallow_gate
+prefer_push_only_fallow_gate || overall_status=1
 
 printf "# FALLOW REVIEW\n" > "$report_tmp"
 
 append_section "OBSERVABILITY" observability_gate || overall_status=1
 append_health_section || overall_status=1
-append_section "AUDIT" bunx --bun fallow "${fallow_args[@]}" audit || overall_status=1
-append_section "DEAD" bunx --bun fallow "${fallow_args[@]}" dead-code || overall_status=1
-append_section "DUPLICATION" bunx --bun fallow "${fallow_args[@]}" dupes || overall_status=1
-append_section "DOCSTRINGS" "$scribe_bin" "${scribe_args[@]}" || overall_status=1
+append_sarif_section "AUDIT" bunx --bun fallow "${fallow_args[@]}" audit || overall_status=1
+append_sarif_section "DEAD" bunx --bun fallow "${fallow_args[@]}" dead-code || overall_status=1
+append_sarif_section "DUPLICATION" bunx --bun fallow "${fallow_args[@]}" dupes || overall_status=1
+append_sarif_section "DOCSTRINGS" "$scribe_bin" "${scribe_args[@]}" || overall_status=1
 
-cp "$report_tmp" "$review_file"
+if [[ -L "$review_file" ]]; then
+  printf "freview: refusing to overwrite symlinked report path: %s\n" "$review_file" >&2
+  exit 1
+fi
+cp -- "$report_tmp" "$review_file"
 
 if (( overall_status != 0 )); then
   if [[ "$format" == "human" ]]; then
-    cat "$report_tmp"
+    cat -- "$report_tmp"
   else
     human_tmp="$(mktemp)"
-    trap 'rm -f "$section_tmp" "$report_tmp" "$human_tmp"' EXIT
     current_report="$human_tmp"
+    format="human"
     printf "# FALLOW REVIEW\n" > "$human_tmp"
     human_fallow_args=("--root" "$root" "--format" "human")
     human_scribe_args=("--root" "$root" "--format" "human")
@@ -397,7 +504,7 @@ if (( overall_status != 0 )); then
     append_section "DEAD" bunx --bun fallow "${human_fallow_args[@]}" dead-code
     append_section "DUPLICATION" bunx --bun fallow "${human_fallow_args[@]}" dupes
     append_section "DOCSTRINGS" "$scribe_bin" "${human_scribe_args[@]}"
-    cat "$human_tmp"
+    cat -- "$human_tmp"
   fi
 fi
 

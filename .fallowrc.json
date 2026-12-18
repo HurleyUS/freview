@@ -3,7 +3,8 @@
   "entry": [
     "src/index.{js,jsx,mjs}",
     "src/main.{js,jsx,mjs}",
-    "scribe.test.mjs"
+    "scribe.test.mjs",
+    "tests/*.test.mjs"
   ],
   "duplicates": {
     // Hide pair-only clones; focus on widespread copy-paste
