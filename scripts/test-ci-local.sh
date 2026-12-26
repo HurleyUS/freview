@@ -147,18 +147,35 @@ EOF
     ln -sf "$REAL_GIT" "$bin_dir/git"
   fi
 
-  local tool resolved
-  for tool in \
-    bash sh find mktemp mkdir rm cp mv chmod dirname basename env awk grep sed \
-    tr cat uname sort tail head ls stat wc readlink; do
-    if resolved="$(command -v "$tool" 2>/dev/null)"; then
-      resolved="$(readlink -f -- "$resolved")"
-      if [[ ! -e "$bin_dir/$tool" ]]; then
-        ln -sf "$resolved" "$bin_dir/$tool"
-      fi
+  local idx
+  for (( idx = 0; idx < ${#HOST_TOOL_NAMES[@]}; idx++ )); do
+    local tname="${HOST_TOOL_NAMES[$idx]}"
+    local tpath="${HOST_TOOL_PATHS[$idx]}"
+    if [[ ! -e "$bin_dir/$tname" ]]; then
+      ln -sf "$tpath" "$bin_dir/$tname"
     fi
   done
 }
+
+# Resolve host tools once and build the 3 read-only shared stub bin dirs once.
+HOST_TOOL_NAMES=()
+HOST_TOOL_PATHS=()
+for _tool in \
+  bash sh find mktemp mkdir rm cp mv chmod dirname basename env awk grep sed \
+  tr cat uname sort tail head ls stat wc readlink; do
+  if _resolved="$(command -v "$_tool" 2>/dev/null)"; then
+    HOST_TOOL_NAMES+=("$_tool")
+    HOST_TOOL_PATHS+=("$(readlink -f -- "$_resolved")")
+  fi
+done
+unset _tool _resolved
+
+SHARED_BIN_1_1="$TEST_ROOT/_shared_bin_1_1"
+SHARED_BIN_0_1="$TEST_ROOT/_shared_bin_0_1"
+SHARED_BIN_1_0="$TEST_ROOT/_shared_bin_1_0"
+make_stub_bin "$SHARED_BIN_1_1" 1 1
+make_stub_bin "$SHARED_BIN_0_1" 0 1
+make_stub_bin "$SHARED_BIN_1_0" 1 0
 
 populate_stub_repo() {
   local repo_dir="$1"
@@ -275,10 +292,18 @@ make_fixture_case() {
   FX_DIR="$TEST_ROOT/$name"
   FX_HOME="$FX_DIR/home"
   FX_TMP="$FX_HOME/tmp"
-  FX_BIN="$FX_DIR/bin"
   FX_REPO="$FX_DIR/repo"
   mkdir -p -- "$FX_TMP"
-  make_stub_bin "$FX_BIN" "$inc_gl" "$inc_git"
+  if [[ "$inc_gl" == "1" && "$inc_git" == "1" ]]; then
+    FX_BIN="$SHARED_BIN_1_1"
+  elif [[ "$inc_gl" == "0" && "$inc_git" == "1" ]]; then
+    FX_BIN="$SHARED_BIN_0_1"
+  elif [[ "$inc_gl" == "1" && "$inc_git" == "0" ]]; then
+    FX_BIN="$SHARED_BIN_1_0"
+  else
+    FX_BIN="$FX_DIR/bin"
+    make_stub_bin "$FX_BIN" "$inc_gl" "$inc_git"
+  fi
   populate_stub_repo "$FX_REPO"
   if [[ "$do_git" == "1" ]]; then
     init_git_fixture "$FX_REPO"
@@ -286,6 +311,7 @@ make_fixture_case() {
 }
 
 # 1. CLI flags, strict 0|1 validation, and all 7 strict/skip conflict combos
+run_group_1() {
 make_fixture_case "cli-env" 1 1 1
 
 run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" "FLEET_CI_STRICT=true" -- --help
@@ -329,8 +355,10 @@ run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" "FLEET_CI_REQUIRE_GITLEA
 assert_rc 1 "FLEET_CI_REQUIRE_GITLEAKS=1 + FLEET_CI_SKIP_GITLEAKS=1 refused"
 assert_match "Refusing --skip-gitleaks" "conflict msg 7"
 pass "CLI options, strict 0|1 validation, and all 7 strict/skip conflict combos"
+}
 
 # 2. Missing gitleaks fail-closed, non-strict skip, override preflight order (root/broken/nested/tracked-node_modules)
+run_group_2() {
 make_fixture_case "no-gitleaks" 0 1 1
 
 run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
@@ -378,8 +406,10 @@ rm -rf -- "$FX_REPO/node_modules"
 assert_rc 1 "tracked node_modules/.gitleaksignore caught via git ls-files"
 assert_match "Unexpected tracked gitleaks override file" "tracked pruned override msg"
 pass "missing gitleaks fail-closed, non-strict skip, and override preflight (root/broken/nested/tracked-node_modules)"
+}
 
 # 3. Missing git with .git present fails closed; non-git dir nested in parent git stays non-git
+run_group_3() {
 make_fixture_case "no-git" 1 0 1
 run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
 assert_rc 1 "missing git with .git fails closed"
@@ -396,8 +426,10 @@ run_ci "$FX_HOME" "$FX_BIN" "$NESTED_REPO" "TMPDIR=$FX_TMP" --
 assert_rc 0 "nested non-git dir inside parent git stays in non-git mode"
 assert_match "non-git file\\(s\\) with gitleaks dir" "non-git scan executed"
 pass "missing-git fail-closed and nested non-git isolation (no parent .git climb)"
+}
 
 # 4. Non-vacuous dynamic env scrubbing (GIT_*, GITLEAKS_*, PYTHON*, BASH_ENV, ENV, ZDOTDIR, VERCEL_TOKEN)
+run_group_4() {
 make_fixture_case "env-scrub" 1 1 1
 cat > "$FX_REPO/scripts/test-ci-local.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -474,8 +506,10 @@ run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" \
 rm -f -- "$FX_REPO/untracked_secret.mjs"
 assert_rc 1 "dirty repo with clean GIT_DIR decoy and allow-all GITLEAKS_CONFIG still fails"
 pass "non-vacuous dynamic env scrubbing (GIT_*, GITLEAKS_*, PYTHON*, BASH_ENV, ENV, ZDOTDIR, VERCEL_TOKEN)"
+}
 
 # 5. TMPDIR, HOME/.cache, .git, scripts/, and .fallowrc.json symlink/path hardening
+run_group_5() {
 make_fixture_case "path-hardening" 1 1 1
 
 run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=relative/tmp" --
@@ -558,8 +592,10 @@ mv "$FX_DIR/real-fallowrc.json" "$FX_REPO/.fallowrc.json"
 assert_rc 1 "symlinked .fallowrc.json rejected"
 assert_match "Missing or symlinked JSONC file" "symlink fallowrc msg"
 pass "TMPDIR, HOME/.cache, .git, scripts/, and .fallowrc.json symlink/path hardening"
+}
 
 # 6. R2 git gitleaks scans (clean, staged, unstaged allow-bypass, deletion, HEAD~1 under clean HEAD, src/target, unborn scans_run==0)
+run_group_6() {
 make_fixture_case "gitleaks-git" 1 1 1
 
 run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
@@ -609,8 +645,10 @@ run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
 assert_rc 1 "unborn empty git repo with '*' .gitignore fails closed (scans_run == 0)"
 assert_match "No commits, staged changes, or working-tree files were scanned" "scans_run == 0 msg"
 pass "R2 git gitleaks scans (staged, HEAD~1 under clean HEAD, unstaged allow-bypass, deletion, src/target, scans_run==0)"
+}
 
 # 7. Non-git gitleaks scans (clean, secret, copied==0 fail-closed)
+run_group_7() {
 make_fixture_case "gitleaks-nongit" 1 1 0
 run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
 assert_rc 0 "clean non-git directory passes"
@@ -635,8 +673,10 @@ run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
 assert_rc 1 "non-git mode fails closed when 0 files remain to scan"
 assert_match "No files found to scan in non-git directory" "non-git copied==0 msg"
 pass "non-git gitleaks scans (clean, src/target secret, copied==0 fail-closed)"
+}
 
 # 8. O_NOFOLLOW symlink escape, broken symlink, symlinked ancestor dir, and FIFO rejection (git & non-git)
+run_group_8() {
 EXT_DIR="$TEST_ROOT/external-escape"
 mkdir -p -- "$EXT_DIR"
 printf 'outside secret\n' > "$EXT_DIR/outside.txt"
@@ -697,12 +737,55 @@ rm -f -- "$FX_REPO/pipe.fifo"
 assert_rc 1 "non-git mode rejects FIFO non-regular file"
 assert_match "refusing non-regular file" "nongit FIFO msg"
 pass "O_NOFOLLOW symlink escape, broken symlink, symlinked ancestor dir, and FIFO rejection (git & non-git)"
+}
 
 # 9. Same-repo recursion guard (_FREVIEW_CI_ACTIVE_REPO)
+run_group_9() {
 make_fixture_case "recursion-guard" 1 1 1
 run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" "_FREVIEW_CI_ACTIVE_REPO=$FX_REPO" --
 assert_rc 1 "same-repo recursion guard fails closed"
 assert_match "Refusing nested recursive invocation" "recursion guard msg"
 pass "same-repo recursion guard"
+}
 
+# Run the 9 disjoint fixture groups with modest bounded concurrency (default 2
+# workers to stay OOM-safe on 4-core / 5.7 GiB hosts) and deterministic output.
+MAX_JOBS="${FREVIEW_CI_TEST_JOBS:-2}"
+if [[ ! "$MAX_JOBS" =~ ^[1-9][0-9]*$ ]]; then
+  MAX_JOBS=2
+fi
+# Schedule the two longest groups (6 and 8) first to minimize tail latency.
+GROUP_ORDER=(6 8 5 4 2 7 3 1 9)
+running=0
+for g in "${GROUP_ORDER[@]}"; do
+  while (( running >= MAX_JOBS )); do
+    wait -n 2>/dev/null || true
+    running=$((running - 1))
+  done
+  (
+    trap - EXIT INT TERM HUP
+    set +e
+    ( "run_group_${g}" ) > "$TEST_ROOT/group_${g}.out" 2>&1
+    printf '%d\n' "$?" > "$TEST_ROOT/group_${g}.rc"
+  ) &
+  running=$((running + 1))
+done
+wait || true
+
+failed=0
+for g in 1 2 3 4 5 6 7 8 9; do
+  rc=1
+  if [[ -f "$TEST_ROOT/group_${g}.rc" ]]; then
+    IFS= read -r rc < "$TEST_ROOT/group_${g}.rc" || rc=1
+  fi
+  if [[ "$rc" == "0" ]]; then
+    cat -- "$TEST_ROOT/group_${g}.out"
+    PASS_COUNT=$((PASS_COUNT + 1))
+  else
+    [[ -f "$TEST_ROOT/group_${g}.out" ]] && cat -- "$TEST_ROOT/group_${g}.out" >&2
+    failed=1
+  fi
+done
+
+(( failed == 0 )) || exit 1
 printf '\nALL %d FREVIEW CI-LOCAL REGRESSION GROUPS PASSED\n' "$PASS_COUNT"
