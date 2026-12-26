@@ -611,4 +611,48 @@ describe("scribe CLI & auditing", () => {
     expect(singleReport.total).toBe(1);
     expect(singleReport.missing).toBe(1);
   });
+
+  test("batches multi-file git repos, empty files, and filenames containing '=' accurately", () => {
+    const repo = makeTempDir("scribe-batch-");
+    spawnSync("git", ["init", "-q"], { cwd: repo });
+    writeFiles(repo, {
+      ".gitignore": "ignored/\n",
+      "ignored/skip.ts": "export const skipped = 1;\n",
+      "src/empty.ts": "",
+      "src/doc.ts": "/** Module doc. */\nexport const ok = 1;\n",
+      "src/a=b.ts": "export const eqSym = 2;\n",
+      "src/miss.ts": "export function needDoc() {\n  return 3;\n}\n",
+    });
+
+    const jsonRes = runZsh(SCRIBE_BIN, [
+      "--root",
+      repo,
+      "--format",
+      "json",
+      "--explain",
+    ]);
+    expect(jsonRes.status).toBe(1);
+    const report = JSON.parse(jsonRes.stdout);
+    expect(report.total).toBe(3);
+    expect(report.documented).toBe(1);
+    expect(report.missing).toBe(2);
+    expect(report.findings.map((f) => f.symbol).sort()).toEqual([
+      "eqSym",
+      "needDoc",
+    ]);
+
+    const sarifRes = runZsh(SCRIBE_BIN, ["--root", repo, "--format", "sarif"]);
+    expect(sarifRes.status).toBe(1);
+    expect(JSON.parse(sarifRes.stdout).runs[0].results.length).toBe(2);
+
+    const fixRes = runZsh(SCRIBE_BIN, [
+      "--fix",
+      "--root",
+      repo,
+      "--format",
+      "json",
+    ]);
+    expect(fixRes.status).toBe(0);
+    expect(JSON.parse(fixRes.stdout).documented).toBe(3);
+  });
 });
