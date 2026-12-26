@@ -234,7 +234,8 @@ append_health_section() {
 observability_gate() {
   local gate_root="$root"
 
-  python3 - "$gate_root" <<'PYOBS'
+  python3 -I -B - "$gate_root" <<'PYOBS'
+import collections
 import json
 import os
 import sys
@@ -266,31 +267,68 @@ if package_path.exists() or package_path.is_symlink():
 
 skip_dirs = {".git", ".next", ".vercel", "node_modules", "dist", "build", "coverage", ".turbo", "DerivedData", ".expo"}
 suffixes = {".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".cjs", ".json", ".swift", ".kt", ".java", ".m", ".mm", ".plist", ".gradle", ".kts", ".rb"}
-texts = []
-for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-    current = Path(dirpath)
-    dirnames[:] = [
-        d for d in sorted(dirnames)
-        if d not in skip_dirs and not (current / d).is_symlink()
-    ]
-    for name in sorted(filenames):
-        path = current / name
-        if path.is_symlink() or not path.is_file() or path.suffix not in suffixes:
-            continue
-        try:
-            rel = str(path.relative_to(root))
-            texts.append((rel, path.read_text(errors="ignore")))
-        except Exception:
-            pass
+tracked_names = {
+    "next.config.ts",
+    "next.config.js",
+    "next.config.mjs",
+    "app.json",
+    "app.config.ts",
+    "app.config.js",
+    "Package.swift",
+    "Podfile",
+    "instrumentation.ts",
+    "instrumentation.js",
+    "sentry.server.config.ts",
+    "sentry.server.config.js",
+    "instrumentation-client.ts",
+    "instrumentation-client.js",
+    "sentry.client.config.ts",
+    "sentry.client.config.js",
+}
 
-blob = "\n".join(text for _, text in texts)
-files = {rel for rel, _ in texts}
+# Phase 1: metadata-only BFS walk (zero source file reads until a supported app platform is detected).
+found_files = set()
+has_xcodeproj_pbxproj = False
+candidate_paths = []
+queue = collections.deque([str(root)])
+while queue:
+    cur_dir = queue.popleft()
+    subdirs = []
+    dir_files = []
+    try:
+        with os.scandir(cur_dir) as it:
+            for entry in it:
+                name = entry.name
+                try:
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if name not in skip_dirs:
+                            subdirs.append(entry.path)
+                        continue
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                _, ext = os.path.splitext(name)
+                if ext not in suffixes:
+                    continue
+                if name in tracked_names:
+                    found_files.add(name)
+                if name == "project.pbxproj" and cur_dir.endswith(".xcodeproj"):
+                    has_xcodeproj_pbxproj = True
+                dir_files.append(entry.path)
+    except OSError:
+        continue
+    if dir_files:
+        dir_files.sort()
+        candidate_paths.extend(dir_files)
+    if subdirs:
+        subdirs.sort()
+        queue.extend(subdirs)
 
 def has_file(name):
-    return any(rel == name or rel.endswith("/" + name) for rel in files)
-
-def has_any(*needles):
-    return any(needle in blob for needle in needles)
+    return name in found_files
 
 platforms = []
 if "next" in deps or has_file("next.config.ts") or has_file("next.config.js") or has_file("next.config.mjs"):
@@ -299,11 +337,62 @@ if "react-native" in deps or "expo" in deps or has_file("app.json") or has_file(
     platforms.append("react-native")
 if "electron" in deps or "electron-builder" in deps or "electron-vite" in deps:
     platforms.append("electron")
-if has_file("Package.swift") or has_file("Podfile") or any(rel.endswith(".xcodeproj/project.pbxproj") for rel in files):
+if has_file("Package.swift") or has_file("Podfile") or has_xcodeproj_pbxproj:
     platforms.append("swift")
 if not platforms:
     # Unknown/non-app repo: do not block library/tooling packages.
     sys.exit(0)
+
+# Phase 2: stream candidate files in fixed 64 KiB overlapping chunks and early-exit once all signals match.
+# Each group stores mathematically minimal needles (e.g. *_SENTRY_DSN implies SENTRY_DSN).
+pending = {
+    "env_sentry": (b"SENTRY_DSN", b"SENTRY_AUTH_TOKEN"),
+    "env_posthog_key": (b"POSTHOG_KEY",),
+    "env_posthog_host": (b"POSTHOG_HOST",),
+}
+if "next" in platforms:
+    pending["next_sentry_cfg"] = (b"withSentryConfig",)
+    pending["next_posthog_init"] = (b"posthog.init",)
+    pending["next_posthog_provider"] = (b"PostHogProvider", b"posthog-js/react")
+if "react-native" in platforms:
+    pending["rn_sentry_init"] = (b"Sentry.init", b"SentryReactNative.init")
+    pending["rn_posthog"] = (b"PostHogProvider", b"new PostHog", b"posthog.init")
+if "electron" in platforms:
+    pending["el_sentry_init"] = (b"Sentry.init",)
+    pending["el_posthog"] = (b"posthog.init", b"PostHog")
+if "swift" in platforms:
+    pending["sw_sentry_sdk"] = (b"Sentry", b"sentry-cocoa")
+    pending["sw_posthog_sdk"] = (b"PostHog", b"posthog-ios")
+    pending["sw_sentry_start"] = (b"SentrySDK",)
+    pending["sw_posthog_setup"] = (b"PostHogConfig", b"PostHogSDK")
+
+matched = set()
+overlap = max(len(needle) for needles in pending.values() for needle in needles) - 1
+chunk_size = 65536
+for path in candidate_paths:
+    if not pending:
+        break
+    try:
+        with open(path, "rb") as fh:
+            tail = b""
+            while pending:
+                chunk = fh.read(chunk_size)
+                if not chunk:
+                    break
+                buf = tail + chunk
+                done = []
+                for gid, needles in pending.items():
+                    for needle in needles:
+                        if needle in buf:
+                            done.append(gid)
+                            break
+                for gid in done:
+                    matched.add(gid)
+                    del pending[gid]
+                if overlap > 0:
+                    tail = buf[-overlap:] if len(buf) > overlap else buf
+    except OSError:
+        continue
 
 failures = []
 
@@ -313,15 +402,15 @@ if "next" in platforms:
         failures.append("Next.js: missing @sentry/nextjs dependency")
     if "posthog-js" not in deps:
         failures.append("Next.js: missing posthog-js dependency")
-    if "withSentryConfig" not in blob:
+    if "next_sentry_cfg" not in matched:
         failures.append("Next.js: missing Sentry wrapper withSentryConfig in next.config.*")
     if not (has_file("instrumentation.ts") or has_file("instrumentation.js") or has_file("sentry.server.config.ts") or has_file("sentry.server.config.js")):
         failures.append("Next.js: missing server-side Sentry instrumentation")
     if not (has_file("instrumentation-client.ts") or has_file("instrumentation-client.js") or has_file("sentry.client.config.ts") or has_file("sentry.client.config.js")):
         failures.append("Next.js: missing client-side Sentry instrumentation")
-    if not has_any("posthog.init"):
+    if "next_posthog_init" not in matched:
         failures.append("Next.js: missing PostHog browser initialization: posthog.init")
-    if not has_any("PostHogProvider", "posthog-js/react"):
+    if "next_posthog_provider" not in matched:
         failures.append("Next.js: missing PostHog React provider")
 
 if "react-native" in platforms:
@@ -329,9 +418,9 @@ if "react-native" in platforms:
         failures.append("React Native/Expo: missing @sentry/react-native or sentry-expo dependency")
     if not any(dep in deps for dep in ("posthog-react-native", "posthog-js")):
         failures.append("React Native/Expo: missing posthog-react-native dependency")
-    if not has_any("Sentry.init", "SentryReactNative.init"):
+    if "rn_sentry_init" not in matched:
         failures.append("React Native/Expo: missing Sentry.init")
-    if not has_any("PostHogProvider", "new PostHog", "posthog.init"):
+    if "rn_posthog" not in matched:
         failures.append("React Native/Expo: missing PostHog initialization/provider")
 
 if "electron" in platforms:
@@ -339,30 +428,27 @@ if "electron" in platforms:
         failures.append("Electron: missing @sentry/electron dependency")
     if not any(dep in deps for dep in ("posthog-js", "posthog-node")):
         failures.append("Electron: missing PostHog dependency")
-    if not has_any("Sentry.init"):
+    if "el_sentry_init" not in matched:
         failures.append("Electron: missing Sentry.init")
-    if not has_any("posthog.init", "new PostHog", "PostHog"):
+    if "el_posthog" not in matched:
         failures.append("Electron: missing PostHog initialization")
 
 if "swift" in platforms:
-    if not has_any("Sentry", "sentry-cocoa", "SentrySDK", "https://github.com/getsentry/sentry-cocoa"):
+    if "sw_sentry_sdk" not in matched:
         failures.append("Swift/iOS: missing Sentry SDK dependency or import")
-    if not has_any("PostHog", "posthog-ios", "https://github.com/PostHog/posthog-ios"):
+    if "sw_posthog_sdk" not in matched:
         failures.append("Swift/iOS: missing PostHog SDK dependency or import")
-    if not has_any("SentrySDK.start", "SentrySDK"):
+    if "sw_sentry_start" not in matched:
         failures.append("Swift/iOS: missing SentrySDK.start")
-    if not has_any("PostHogSDK.shared.setup", "PostHogConfig", "PostHogSDK"):
+    if "sw_posthog_setup" not in matched:
         failures.append("Swift/iOS: missing PostHog setup")
 
 # Cross-platform env/key usage checks. Prefixes vary by framework, but the signal should exist in code/config.
-sentry_env_signals = ("SENTRY_DSN", "NEXT_PUBLIC_SENTRY_DSN", "EXPO_PUBLIC_SENTRY_DSN", "VITE_SENTRY_DSN", "SENTRY_AUTH_TOKEN")
-posthog_key_signals = ("POSTHOG_KEY", "NEXT_PUBLIC_POSTHOG_KEY", "EXPO_PUBLIC_POSTHOG_KEY", "VITE_POSTHOG_KEY")
-posthog_host_signals = ("POSTHOG_HOST", "NEXT_PUBLIC_POSTHOG_HOST", "EXPO_PUBLIC_POSTHOG_HOST", "VITE_POSTHOG_HOST")
-if not has_any(*sentry_env_signals):
+if "env_sentry" not in matched:
     failures.append("missing Sentry DSN/auth env usage")
-if not has_any(*posthog_key_signals):
+if "env_posthog_key" not in matched:
     failures.append("missing PostHog key env usage")
-if not has_any(*posthog_host_signals):
+if "env_posthog_host" not in matched:
     failures.append("missing PostHog host env usage")
 
 if failures:

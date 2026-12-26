@@ -348,6 +348,37 @@ esac
     expect(passRes.status).toBe(0);
   });
 
+  test("observability gate matches signals spanning 64 KiB chunk boundaries", () => {
+    const repo = makeTempDir("freview-obs-chunk-");
+    const pad = "a".repeat(65530);
+    writeFiles(repo, {
+      "package.json": JSON.stringify({
+        name: "chunk-next",
+        dependencies: {
+          next: "15.0.0",
+          "@sentry/nextjs": "8.0.0",
+          "posthog-js": "1.0.0",
+        },
+      }),
+      "next.config.mjs": `/** Config. */\n// ${pad}withSentryConfig\nexport default {};\n`,
+      "instrumentation.ts": `/** Server. */\n// ${pad}NEXT_PUBLIC_SENTRY_DSN\nexport const s = 1;\n`,
+      "instrumentation-client.ts": `/** Client. */\n// ${pad}posthog.init\n// ${pad}NEXT_PUBLIC_POSTHOG_KEY\n// ${pad}NEXT_PUBLIC_POSTHOG_HOST\nexport const c = 1;\n`,
+      "src/provider.tsx": `/** Provider. */\n// ${pad}PostHogProvider\nexport const p = 1;\n`,
+    });
+
+    const res = runFreviewWithStub(
+      repo,
+      ["--ci"],
+      `
+case "$*" in
+  *" init "*|*" setup-hooks "*) exit 0 ;;
+  *) printf '%s\\n' '${CLEAN_SARIF}'; exit 0 ;;
+esac
+`,
+    );
+    expect(res.status).toBe(0);
+  });
+
   test("refuses symlinked REVIEW.md and symlinked fallow-gate.sh", () => {
     const repo = makeTempDir("freview-sym-");
     const target = join(makeTempDir("freview-target-"), "victim.txt");
