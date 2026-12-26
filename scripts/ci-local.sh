@@ -261,23 +261,118 @@ else:
 PY
 }
 
-CANON_HOME="$(validate_dir_py absdir "${HOME:-}" "HOME")"
-
 SCRIPT_SOURCE="${BASH_SOURCE[0]}"
 [[ -f "$SCRIPT_SOURCE" && ! -L "$SCRIPT_SOURCE" ]] || die "Refusing missing or symlinked script path: $SCRIPT_SOURCE"
 SCRIPT_PARENT="$(dirname -- "$SCRIPT_SOURCE")"
-SCRIPT_DIR="$(validate_dir_py dir "$SCRIPT_PARENT" "script directory")"
-SCRIPT_REPO_DIR="$(validate_dir_py dir "$SCRIPT_DIR/.." "script repository directory")"
 
-if [[ -n "${FLEET_CI_REPO_DIR:-}" ]]; then
-  REPO_DIR="$(validate_dir_py dir "$FLEET_CI_REPO_DIR" "FLEET_CI_REPO_DIR")"
-else
-  REPO_DIR="$SCRIPT_REPO_DIR"
-fi
+# Validate HOME, script dir, repo dir, recursion guard, and optional TMPDIR in one python3 call.
+CANON_HOME=""
+REPO_DIR=""
+tmp_canon=""
+{
+  IFS= read -r -d '' CANON_HOME
+  IFS= read -r -d '' REPO_DIR
+  IFS= read -r -d '' tmp_canon
+} < <(
+  python3 -I -B - "${HOME:-}" "$SCRIPT_PARENT" "${FLEET_CI_REPO_DIR:-}" "${_FREVIEW_CI_ACTIVE_REPO:-}" "${TMPDIR:-}" <<'PY'
+import os
+import stat
+import sys
 
-if [[ "${_FREVIEW_CI_ACTIVE_REPO:-}" == "$REPO_DIR" ]]; then
-  die "Refusing nested recursive invocation on $REPO_DIR"
-fi
+def validate_dir(mode, raw, label):
+    if not raw:
+        sys.stderr.write(f"ERROR [ci-local]: {label} is empty\n")
+        sys.exit(1)
+    if "\n" in raw or "\r" in raw:
+        sys.stderr.write(f"ERROR [ci-local]: refusing newline in {label}\n")
+        sys.exit(1)
+
+    trimmed = raw.rstrip("/") or "/"
+    if trimmed == "/":
+        sys.stderr.write(f"ERROR [ci-local]: refusing root directory as {label}\n")
+        sys.exit(1)
+
+    if mode == "tmpdir":
+        if not os.path.isabs(trimmed):
+            sys.stderr.write(f"ERROR [ci-local]: {label} must be an absolute path: {raw}\n")
+            sys.exit(1)
+        parts = [p for p in trimmed.split("/") if p]
+        if ".." in parts:
+            sys.stderr.write(f"ERROR [ci-local]: refusing '..' component in {label}: {raw}\n")
+            sys.exit(1)
+        cur = ""
+        st = None
+        for part in parts:
+            cur = f"{cur}/{part}"
+            try:
+                st = os.lstat(cur)
+            except OSError as exc:
+                sys.stderr.write(f"ERROR [ci-local]: {label} path inaccessible ({cur}): {exc}\n")
+                sys.exit(1)
+            if stat.S_ISLNK(st.st_mode):
+                sys.stderr.write(f"ERROR [ci-local]: refusing symlinked {label} or symlink component: {raw} ({cur})\n")
+                sys.exit(1)
+        if st is None or not stat.S_ISDIR(st.st_mode):
+            sys.stderr.write(f"ERROR [ci-local]: {label} is not a directory: {raw}\n")
+            sys.exit(1)
+        canon = os.path.realpath(trimmed, strict=True)
+        norm = os.path.normpath(trimmed)
+        if "\n" in canon or "\r" in canon:
+            sys.stderr.write(f"ERROR [ci-local]: refusing newline in canonical {label}\n")
+            sys.exit(1)
+        if canon != norm or canon == "/":
+            sys.stderr.write(f"ERROR [ci-local]: refusing {label} resolving through symlink or root: {raw} -> {canon}\n")
+            sys.exit(1)
+        if not os.access(canon, os.R_OK | os.W_OK | os.X_OK):
+            sys.stderr.write(f"ERROR [ci-local]: {label} is not readable/writable/searchable: {raw}\n")
+            sys.exit(1)
+        return canon
+
+    if mode == "absdir":
+        if not os.path.isabs(trimmed):
+            sys.stderr.write(f"ERROR [ci-local]: {label} must be an absolute path: {raw}\n")
+            sys.exit(1)
+        if ".." in [p for p in trimmed.split("/") if p]:
+            sys.stderr.write(f"ERROR [ci-local]: refusing '..' component in {label}: {raw}\n")
+            sys.exit(1)
+    try:
+        st = os.lstat(trimmed)
+    except OSError as exc:
+        sys.stderr.write(f"ERROR [ci-local]: {label} does not exist: {raw} ({exc})\n")
+        sys.exit(1)
+    if stat.S_ISLNK(st.st_mode):
+        sys.stderr.write(f"ERROR [ci-local]: refusing symlink {label}: {raw}\n")
+        sys.exit(1)
+    if not stat.S_ISDIR(st.st_mode):
+        sys.stderr.write(f"ERROR [ci-local]: {label} is not a directory: {raw}\n")
+        sys.exit(1)
+    canon = os.path.realpath(trimmed, strict=True)
+    if "\n" in canon or "\r" in canon or canon == "/":
+        sys.stderr.write(f"ERROR [ci-local]: refusing invalid canonical {label}\n")
+        sys.exit(1)
+    return canon
+
+home_raw, script_parent, fleet_repo, active_repo, tmp_raw = sys.argv[1:6]
+canon_home = validate_dir("absdir", home_raw, "HOME")
+script_dir = validate_dir("dir", script_parent, "script directory")
+script_repo_dir = validate_dir("dir", os.path.join(script_dir, ".."), "script repository directory")
+repo_dir = validate_dir("dir", fleet_repo, "FLEET_CI_REPO_DIR") if fleet_repo else script_repo_dir
+
+if active_repo and active_repo == repo_dir:
+    sys.stderr.write(f"ERROR [ci-local]: Refusing nested recursive invocation on {repo_dir}\n")
+    sys.exit(1)
+
+canon_tmp = ""
+if tmp_raw:
+    canon_tmp = validate_dir("tmpdir", tmp_raw, "TMPDIR")
+    if canon_tmp == repo_dir or canon_tmp.startswith(repo_dir + "/"):
+        sys.stderr.write(f"ERROR [ci-local]: Refusing TMPDIR inside repository directory: {canon_tmp} (repo: {repo_dir})\n")
+        sys.exit(1)
+
+sys.stdout.write(f"{canon_home}\0{repo_dir}\0{canon_tmp}\0")
+PY
+)
+[[ -n "$CANON_HOME" && -n "$REPO_DIR" ]] || exit 1
 export _FREVIEW_CI_ACTIVE_REPO="$REPO_DIR"
 
 # Validate caller TMPDIR BEFORE changing directory. Fail closed on invalid,
@@ -285,11 +380,7 @@ export _FREVIEW_CI_ACTIVE_REPO="$REPO_DIR"
 # Adopt caller TMPDIR directly (never deleting it on exit) only when disk-backed
 # inside canonical $HOME; otherwise upgrade cleanly to a private 0700 dir under $CANON_HOME/.cache.
 use_caller_tmp=0
-if [[ -n "${TMPDIR:-}" ]]; then
-  tmp_canon="$(validate_dir_py tmpdir "$TMPDIR" "TMPDIR")"
-  if [[ "$tmp_canon" == "$REPO_DIR" || "$tmp_canon" == "$REPO_DIR/"* ]]; then
-    die "Refusing TMPDIR inside repository directory: $tmp_canon (repo: $REPO_DIR)"
-  fi
+if [[ -n "$tmp_canon" ]]; then
   tmp_fs="$(LC_ALL=C stat -f -c '%T' -- "$tmp_canon" 2>/dev/null || true)"
   if [[ "$tmp_canon" == "$CANON_HOME/"* && -n "$tmp_fs" && "$tmp_fs" != "tmpfs" && "$tmp_fs" != "ramfs" ]]; then
     export TMPDIR="$tmp_canon"
@@ -376,7 +467,11 @@ detect_git_repo() {
     command -v git >/dev/null 2>&1 || die "Repository contains .git but git is not found on PATH"
     local git_top canon_top
     git_top="$(git rev-parse --show-toplevel)" || die "Failed to inspect git repository at $REPO_DIR"
-    canon_top="$(validate_dir_py dir "$git_top" "git toplevel")"
+    if [[ "$git_top" == "$REPO_DIR" ]]; then
+      canon_top="$REPO_DIR"
+    else
+      canon_top="$(validate_dir_py dir "$git_top" "git toplevel")"
+    fi
     [[ "$canon_top" == "$REPO_DIR" ]] || die "git toplevel ($canon_top) does not match repository root ($REPO_DIR)"
     IN_GIT_REPO=1
   fi
@@ -402,24 +497,23 @@ check_no_gitleaks_overrides() {
 
   detect_git_repo
   if (( IN_GIT_REPO == 1 )); then
-    python3 -I -B - <<'PY'
-import subprocess
-import sys
-
-proc = subprocess.run(["git", "ls-files", "-z"], capture_output=True, check=True)
-bad = []
-for raw in proc.stdout.split(b"\0"):
-    if not raw:
-        continue
-    rel = raw.decode("utf-8", errors="replace")
-    if any(p in (".gitleaks.toml", ".gitleaksignore") for p in rel.split("/")):
-        bad.append(rel)
-if bad:
-    sys.stderr.write("ERROR [ci-local]: Unexpected tracked gitleaks override file in git index:\n")
-    for item in bad:
-        sys.stderr.write(f"  {item}\n")
-    sys.exit(1)
-PY
+    local -a bad_tracked=()
+    local rel=""
+    while IFS= read -r -d '' rel; do
+      case "/$rel/" in
+        */.gitleaks.toml/*|*/.gitleaksignore/*)
+          bad_tracked+=("$rel")
+          ;;
+      esac
+    done < <(git ls-files -z)
+    if (( ${#bad_tracked[@]} > 0 )); then
+      printf 'ERROR [ci-local]: Unexpected tracked gitleaks override file in git index:\n' >&2
+      local item
+      for item in "${bad_tracked[@]}"; do
+        printf '  %s\n' "$item" >&2
+      done
+      return 1
+    fi
   fi
 
   printf 'No gitleaks override files found.\n'
@@ -646,7 +740,11 @@ run_gitleaks_scan() {
       \( -type d \( -name '.git' -o -name 'node_modules' \) -prune \) \
       -o \( ! -type d ! -type f ! -type l \) -print0 >> "$wt_untracked"
 
-    copied="$(copy_for_scan_batch git "$wt_tracked" "$wt_untracked")"
+    if [[ -s "$wt_tracked" || -s "$wt_untracked" ]]; then
+      copied="$(copy_for_scan_batch git "$wt_tracked" "$wt_untracked")"
+    else
+      copied=0
+    fi
     if (( copied > 0 )); then
       printf 'Scanning %d unstaged/untracked working-tree file(s) with gitleaks dir...\n' "$copied"
       run_gitleaks_dir -- "$CI_WORK/wt-scan"
@@ -672,7 +770,6 @@ if (( SKIP_GITLEAKS == 0 )); then
   run_stage "gitleaks override preflight" check_no_gitleaks_overrides
   command -v gitleaks >/dev/null 2>&1 \
     || die "gitleaks is required on PATH (pass --skip-gitleaks or FLEET_CI_SKIP_GITLEAKS=1 outside strict mode to bypass)"
-  detect_git_repo
 else
   warn "Skipping gitleaks secret scan (--skip-gitleaks / FLEET_CI_SKIP_GITLEAKS=1)"
 fi
