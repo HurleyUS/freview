@@ -127,108 +127,86 @@ scribe_args=("--root" "$root" "--format" "$format")
 (( ci )) && fallow_args+=("--ci") && scribe_args+=("--ci")
 (( fail_on_issues )) && fallow_args+=("--fail-on-issues") && scribe_args+=("--fail-on-issues")
 
-section_tmp="$(mktemp)"
-report_tmp="$(mktemp)"
-human_tmp=""
-current_report="$report_tmp"
-trap 'rm -f -- "$section_tmp" "$report_tmp" ${human_tmp:+"$human_tmp"}' EXIT
+work_dir="$(mktemp -d)"
+report_tmp="$work_dir/report.md"
+human_tmp="$work_dir/human.md"
+trap 'rm -rf -- "$work_dir"' EXIT
 
-section_is_clean_sarif() {
-  python3 - "$section_tmp" <<'PYSARIF'
+check_clean_sarif_batch() {
+  local -a py_args=()
+  local key file head_text
+  while (( $# >= 2 )); do
+    key="$1"
+    file="$2"
+    shift 2
+    [[ -s "$file" ]] || continue
+    head_text="$(<"$file")"
+    head_text="${head_text#"${head_text%%[![:space:]]*}"}"
+    [[ "$head_text" == \{* ]] || continue
+    py_args+=("$key" "$file")
+  done
+
+  (( ${#py_args[@]} > 0 )) || return 0
+
+  python3 -I -B - "${py_args[@]}" <<'PYSARIF'
 import json
 import sys
 from pathlib import Path
 
-try:
-    payload = json.loads(Path(sys.argv[1]).read_text())
-except Exception:
-    sys.exit(1)
+def is_clean(path_str):
+    try:
+        payload = json.loads(Path(path_str).read_text())
+    except Exception:
+        return False
 
-if not isinstance(payload, dict):
-    sys.exit(1)
-if not isinstance(payload.get("version"), str) or not payload["version"].strip():
-    sys.exit(1)
+    if not isinstance(payload, dict):
+        return False
+    if not isinstance(payload.get("version"), str) or not payload["version"].strip():
+        return False
 
-runs = payload.get("runs")
-if not isinstance(runs, list) or len(runs) == 0:
-    sys.exit(1)
+    runs = payload.get("runs")
+    if not isinstance(runs, list) or len(runs) == 0:
+        return False
 
-for run in runs:
-    if not isinstance(run, dict):
-        sys.exit(1)
-    if "results" in run and run["results"] is not None:
-        if not isinstance(run["results"], list) or len(run["results"]) > 0:
-            sys.exit(1)
-    if "invocations" in run and run["invocations"] is not None:
-        invocations = run["invocations"]
-        if not isinstance(invocations, list):
-            sys.exit(1)
-        for inv in invocations:
-            if not isinstance(inv, dict):
-                sys.exit(1)
-            if inv.get("executionSuccessful") is False:
-                sys.exit(1)
+    for run in runs:
+        if not isinstance(run, dict):
+            return False
+        if "results" in run and run["results"] is not None:
+            if not isinstance(run["results"], list) or len(run["results"]) > 0:
+                return False
+        if "invocations" in run and run["invocations"] is not None:
+            invocations = run["invocations"]
+            if not isinstance(invocations, list):
+                return False
+            for inv in invocations:
+                if not isinstance(inv, dict):
+                    return False
+                if inv.get("executionSuccessful") is False:
+                    return False
 
-sys.exit(0)
+    return True
+
+args = sys.argv[1:]
+for idx in range(0, len(args), 2):
+    key, path_str = args[idx], args[idx + 1]
+    if is_clean(path_str):
+        print(key)
 PYSARIF
 }
 
-append_section_internal() {
-  local allow_empty_sarif="$1"
+append_captured_section() {
+  local target_report="$1"
   local title="$2"
-  shift 2
-  : > "$section_tmp"
+  local out_file="$3"
+  local section_status="$4"
 
-  "$@" > "$section_tmp" 2>&1
-  local section_status=$?
-
-  # Some Fallow SARIF commands can exit non-zero even when they produced a
-  # valid SARIF report with zero results and no failed invocations. Only forgive
-  # strictly valid empty SARIF output on SARIF-producing sections.
-  if (( allow_empty_sarif == 1 && section_status != 0 && section_status < 126 )) \
-    && [[ "$format" == "sarif" ]] \
-    && section_is_clean_sarif; then
-    section_status=0
-  fi
-
-  if [[ -s "$section_tmp" || "$section_status" -ne 0 ]]; then
+  if [[ -s "$out_file" || "$section_status" -ne 0 ]]; then
     {
       printf "\n## %s\n\n" "$title"
-      cat -- "$section_tmp"
+      cat -- "$out_file"
       printf "\n"
-    } >> "$current_report"
+    } >> "$target_report"
   fi
-
-  return "$section_status"
-}
-
-append_section() {
-  local title="$1"
-  shift
-  append_section_internal 0 "$title" "$@"
-}
-
-append_sarif_section() {
-  local title="$1"
-  shift
-  append_section_internal 1 "$title" "$@"
-}
-
-append_health_section() {
-  append_sarif_section "HEALTH" bunx --bun fallow "${fallow_args[@]}" health --complexity
-  local health_status=$?
-
-  if [[ "$format" == "sarif" ]]; then
-    return "$health_status"
-  fi
-
-  if (( health_status != 0 && health_status < 126 )) \
-    && [[ -s "$section_tmp" ]] \
-    && ! grep -Eiq '✗|✘|×|fail|error|command not found|not found|traceback|panic' "$section_tmp"; then
-    return 0
-  fi
-
-  return "$health_status"
 }
 
 observability_gate() {
@@ -524,7 +502,16 @@ prefer_push_only_fallow_gate() {
     return 0
   fi
 
-  python3 - "$gate_path" <<'PYGATE'
+  # Fast path: skip spawning python3 when the hook is already push-only.
+  local hook_content=""
+  local old_doc='Blocks Claude Code git commit and git push when fallow audit returns verdict fail.'
+  local old_pat='git[[:space:]]+(commit|push)([[:space:]]|$)'
+  hook_content="$(<"$gate_path")" || return 1
+  if [[ "$hook_content" != *"$old_doc"* && "$hook_content" != *"$old_pat"* ]]; then
+    return 0
+  fi
+
+  python3 -I -B - "$gate_path" <<'PYGATE'
 import sys
 from pathlib import Path
 
@@ -556,14 +543,73 @@ overall_status=0
 
 prefer_push_only_fallow_gate || overall_status=1
 
-printf "# FALLOW REVIEW\n" > "$report_tmp"
+# Overlap lightweight read-only gates (OBSERVABILITY + DOCSTRINGS) with the
+# sequential Fallow checks (max 1 Fallow instance at a time to keep RAM modest).
+obs_out="$work_dir/obs.out"
+health_out="$work_dir/health.out"
+audit_out="$work_dir/audit.out"
+dead_out="$work_dir/dead.out"
+dupes_out="$work_dir/dupes.out"
+docstrings_out="$work_dir/docstrings.out"
 
-append_section "OBSERVABILITY" observability_gate || overall_status=1
-append_health_section || overall_status=1
-append_sarif_section "AUDIT" bunx --bun fallow "${fallow_args[@]}" audit || overall_status=1
-append_sarif_section "DEAD" bunx --bun fallow "${fallow_args[@]}" dead-code || overall_status=1
-append_sarif_section "DUPLICATION" bunx --bun fallow "${fallow_args[@]}" dupes || overall_status=1
-append_sarif_section "DOCSTRINGS" "$scribe_bin" "${scribe_args[@]}" || overall_status=1
+observability_gate > "$obs_out" 2>&1 &
+obs_pid=$!
+"$scribe_bin" "${scribe_args[@]}" > "$docstrings_out" 2>&1 &
+scribe_pid=$!
+
+bunx --bun fallow "${fallow_args[@]}" health --complexity > "$health_out" 2>&1
+health_status=$?
+bunx --bun fallow "${fallow_args[@]}" audit > "$audit_out" 2>&1
+audit_status=$?
+bunx --bun fallow "${fallow_args[@]}" dead-code > "$dead_out" 2>&1
+dead_status=$?
+bunx --bun fallow "${fallow_args[@]}" dupes > "$dupes_out" 2>&1
+dupes_status=$?
+
+wait "$obs_pid"
+obs_status=$?
+wait "$scribe_pid"
+docstrings_status=$?
+
+# Some Fallow SARIF commands can exit non-zero even when they produced a valid
+# SARIF report with zero results and no failed invocations. Validate all
+# non-zero SARIF sections in a single batched python3 invocation.
+if [[ "$format" == "sarif" ]]; then
+  sarif_candidates=()
+  (( health_status != 0 && health_status < 126 )) && sarif_candidates+=(health "$health_out")
+  (( audit_status != 0 && audit_status < 126 )) && sarif_candidates+=(audit "$audit_out")
+  (( dead_status != 0 && dead_status < 126 )) && sarif_candidates+=(dead "$dead_out")
+  (( dupes_status != 0 && dupes_status < 126 )) && sarif_candidates+=(dupes "$dupes_out")
+  (( docstrings_status != 0 && docstrings_status < 126 )) && sarif_candidates+=(docstrings "$docstrings_out")
+
+  if (( ${#sarif_candidates[@]} > 0 )); then
+    while IFS= read -r clean_key; do
+      case "$clean_key" in
+        health) health_status=0 ;;
+        audit) audit_status=0 ;;
+        dead) dead_status=0 ;;
+        dupes) dupes_status=0 ;;
+        docstrings) docstrings_status=0 ;;
+      esac
+    done < <(check_clean_sarif_batch "${sarif_candidates[@]}")
+  fi
+else
+  if (( health_status != 0 && health_status < 126 )) \
+    && [[ -s "$health_out" ]] \
+    && ! grep -Eiq '✗|✘|×|fail|error|command not found|not found|traceback|panic' "$health_out"; then
+    health_status=0
+  fi
+fi
+
+(( obs_status != 0 || health_status != 0 || audit_status != 0 || dead_status != 0 || dupes_status != 0 || docstrings_status != 0 )) && overall_status=1
+
+printf "# FALLOW REVIEW\n" > "$report_tmp"
+append_captured_section "$report_tmp" "OBSERVABILITY" "$obs_out" "$obs_status"
+append_captured_section "$report_tmp" "HEALTH" "$health_out" "$health_status"
+append_captured_section "$report_tmp" "AUDIT" "$audit_out" "$audit_status"
+append_captured_section "$report_tmp" "DEAD" "$dead_out" "$dead_status"
+append_captured_section "$report_tmp" "DUPLICATION" "$dupes_out" "$dupes_status"
+append_captured_section "$report_tmp" "DOCSTRINGS" "$docstrings_out" "$docstrings_status"
 
 if [[ -L "$review_file" ]]; then
   printf "freview: refusing to overwrite symlinked report path: %s\n" "$review_file" >&2
@@ -575,21 +621,41 @@ if (( overall_status != 0 )); then
   if [[ "$format" == "human" ]]; then
     cat -- "$report_tmp"
   else
-    human_tmp="$(mktemp)"
-    current_report="$human_tmp"
-    format="human"
     printf "# FALLOW REVIEW\n" > "$human_tmp"
     human_fallow_args=("--root" "$root" "--format" "human")
     human_scribe_args=("--root" "$root" "--format" "human")
     (( explain )) && human_fallow_args+=("--explain") && human_scribe_args+=("--explain")
     (( summary )) && human_fallow_args+=("--summary") && human_scribe_args+=("--summary")
 
-    append_section "OBSERVABILITY" observability_gate
-    append_section "HEALTH" bunx --bun fallow "${human_fallow_args[@]}" health --complexity
-    append_section "AUDIT" bunx --bun fallow "${human_fallow_args[@]}" audit
-    append_section "DEAD" bunx --bun fallow "${human_fallow_args[@]}" dead-code
-    append_section "DUPLICATION" bunx --bun fallow "${human_fallow_args[@]}" dupes
-    append_section "DOCSTRINGS" "$scribe_bin" "${human_scribe_args[@]}"
+    # OBSERVABILITY output is format-independent: reuse cached result instead of
+    # re-walking the repository or repeating Vercel env queries.
+    h_health_out="$work_dir/h_health.out"
+    h_audit_out="$work_dir/h_audit.out"
+    h_dead_out="$work_dir/h_dead.out"
+    h_dupes_out="$work_dir/h_dupes.out"
+    h_docstrings_out="$work_dir/h_docstrings.out"
+
+    "$scribe_bin" "${human_scribe_args[@]}" > "$h_docstrings_out" 2>&1 &
+    h_scribe_pid=$!
+
+    bunx --bun fallow "${human_fallow_args[@]}" health --complexity > "$h_health_out" 2>&1
+    h_health_status=$?
+    bunx --bun fallow "${human_fallow_args[@]}" audit > "$h_audit_out" 2>&1
+    h_audit_status=$?
+    bunx --bun fallow "${human_fallow_args[@]}" dead-code > "$h_dead_out" 2>&1
+    h_dead_status=$?
+    bunx --bun fallow "${human_fallow_args[@]}" dupes > "$h_dupes_out" 2>&1
+    h_dupes_status=$?
+
+    wait "$h_scribe_pid"
+    h_docstrings_status=$?
+
+    append_captured_section "$human_tmp" "OBSERVABILITY" "$obs_out" "$obs_status"
+    append_captured_section "$human_tmp" "HEALTH" "$h_health_out" "$h_health_status"
+    append_captured_section "$human_tmp" "AUDIT" "$h_audit_out" "$h_audit_status"
+    append_captured_section "$human_tmp" "DEAD" "$h_dead_out" "$h_dead_status"
+    append_captured_section "$human_tmp" "DUPLICATION" "$h_dupes_out" "$h_dupes_status"
+    append_captured_section "$human_tmp" "DOCSTRINGS" "$h_docstrings_out" "$h_docstrings_status"
     cat -- "$human_tmp"
   fi
 fi
